@@ -94,8 +94,9 @@ dfn web_serve_conn_ptr(appPtr: Ptr, fd: Int, stop: Ptr) -> Unit:
     var app = web_app_of(appPtr)
     var served = 0
     var open = 1
+    var rdr = http_reader_new(fd)
     while open == 1 and served < app.keepMax:
-        var req = http_read_request_lim(fd, app.lim)
+        var req = http_read_request_r(rdr, app.lim)
         if req.bad == 0 - 1:
             open = 0
         else:

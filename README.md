@@ -281,17 +281,22 @@ identical response bodies). Requests per second:
 
 | scenario | Velo `pkg:web` | Node 22.23.4 | Bun 1.4.5 |
 |---|---:|---:|---:|
-| `GET /` (c=1) | 8,531 | 13,808 | 15,501 |
-| `GET /` (c=32) | 14,574 | 33,481 | 60,971 |
-| `GET /json` (c=32) | 13,634 | 30,204 | 49,604 |
-| `GET /users/123` (c=32) | 12,908 | 29,235 | 50,361 |
-| `POST /echo` (c=32) | 9,310 | 25,893 | 43,019 |
+| `GET /` (c=1) | 15,470 | 13,731 | 15,488 |
+| `GET /` (c=32) | 51,743 | 31,460 | 62,325 |
+| `GET /json` (c=32) | 52,470 | 30,419 | 52,103 |
+| `GET /users/123` (c=32) | 46,621 | 29,736 | 50,492 |
+| `POST /echo` (c=32) | 47,423 | 26,205 | 42,014 |
 
-At one connection Velo reaches ~55-62% of the JS runtimes; at 32 connections
-it reaches ~36-45%. The main bottleneck is in `pkg:http`'s request reader:
-it calls `net_read` one byte at a time (no buffered reader), so a ~100-byte
-request costs ~100 syscalls; Node and Bun use optimized buffered HTTP
-parsers. A buffered read path in `pkg:http` is the obvious next win.
+At one connection Velo is level with Bun and ahead of Node; at 32
+connections it is ~1.6x Node and roughly level with Bun on JSON, parameter
+and POST routes (about 83% of Bun on the plain text `GET /`).
+
+`pkg:http` reads requests through a per-connection buffered `Reader`
+(`http_reader_new` + `http_read_request_r`, 16 KiB buffer, head and body
+parsed straight out of the buffer) instead of one `net_read` per byte, and
+the response head is built in one pass over the headers. The remaining gap
+on `GET /` is mostly in `pkg:web`'s own route matcher (`web_split_path`
+allocating arrays and slices per route) and per-request arena allocations.
 
 Reproduce:
 
