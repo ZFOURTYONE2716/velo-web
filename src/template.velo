@@ -1,0 +1,94 @@
+// HTML escaping and {{placeholder}} templates for pkg:web.
+//
+// web_escape turns the five HTML-significant bytes into entities and returns
+// the input unchanged (no allocation) when there is nothing to escape.
+// web_render replaces {{name}} with the HTML-escaped value and {{{name}}}
+// with the raw value; unknown placeholders are left untouched so a template
+// can be shared between server and client code.
+
+import "pkg:http"
+
+// web_name_index returns the index of key in names, or -1.
+dfn web_name_index(names: [Str], key: Str) -> Int:
+    var i = 0
+    while i < len(names):
+        if names[i] == key:
+            return i
+        i = i + 1
+    return 0 - 1
+
+// web_escape HTML-escapes &, <, >, " and '.
+dfn web_escape(s: Str) -> Str:
+    var out = ""
+    var start = 0
+    var i = 0
+    while i < len(s):
+        var c = s[i]
+        var rep = ""
+        if c == 38:
+            rep = "&amp;"
+        elif c == 60:
+            rep = "&lt;"
+        elif c == 62:
+            rep = "&gt;"
+        elif c == 34:
+            rep = "&quot;"
+        elif c == 39:
+            rep = "&#39;"
+        if len(rep) > 0:
+            if i > start:
+                out = out + slice(s, start, i)
+            out = out + rep
+            start = i + 1
+        i = i + 1
+    if start == 0:
+        return s
+    if start < len(s):
+        out = out + slice(s, start, len(s))
+    return out
+
+// web_render_opt is the shared renderer: escape controls whether {{name}}
+// values are HTML-escaped. {{{name}}} is always inserted raw.
+dfn web_render_opt(tpl: Str, names: [Str], values: [Str], escape: Bool) -> Str:
+    var out = ""
+    var n = len(tpl)
+    var i = 0
+    while i < n:
+        var open = http_find_sub(tpl, "{{", i)
+        if open < 0:
+            out = out + slice(tpl, i, n)
+            break
+        if open > i:
+            out = out + slice(tpl, i, open)
+        var raw = false
+        var bodyStart = open + 2
+        var closeTok = "}}"
+        if open + 2 < n and tpl[open + 2] == 123:
+            raw = true
+            bodyStart = open + 3
+            closeTok = "}}}"
+        var close = http_find_sub(tpl, closeTok, bodyStart)
+        if close < 0:
+            out = out + slice(tpl, open, n)
+            break
+        var key = http_trim(slice(tpl, bodyStart, close))
+        var idx = web_name_index(names, key)
+        if idx >= 0 and idx < len(values):
+            var v = values[idx]
+            if escape and not raw:
+                out = out + web_escape(v)
+            else:
+                out = out + v
+        else:
+            out = out + slice(tpl, open, close + len(closeTok))
+        i = close + len(closeTok)
+    return out
+
+// web_render fills {{name}} placeholders with HTML-escaped values.
+dfn web_render(tpl: Str, names: [Str], values: [Str]) -> Str:
+    return web_render_opt(tpl, names, values, true)
+
+// web_render_raw fills {{name}} placeholders without escaping (use for
+// layouts and for values that are already HTML).
+dfn web_render_raw(tpl: Str, names: [Str], values: [Str]) -> Str:
+    return web_render_opt(tpl, names, values, false)

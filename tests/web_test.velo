@@ -1,0 +1,382 @@
+// pkg:web tests: routing, handlers, context helpers, templates, JSON,
+// forms, cookies, signed values, static files, and a loopback server run.
+import "pkg:web"
+import "std:fs"
+import "std:test"
+import "std:task" as tk
+import "std:net" as net
+
+dfn mkreq(method: Str, target: Str) -> Request:
+    var hd = http_headers_new()
+    http_header_add(hd, "Host", "127.0.0.1")
+    return Request(method, target, "HTTP/1.1", hd, "", 0)
+
+// --- handlers used through @addr ---
+
+dfn h_hello(ctx: Ptr, user: Ptr) -> Unit:
+    web_res_text(ctx, 200, "hello")
+    return
+
+dfn h_user(ctx: Ptr, user: Ptr) -> Unit:
+    var id = web_req_param(ctx, "id")
+    web_res_json(ctx, 200, "{\"id\":" + web_json_str(id) + "}")
+    return
+
+dfn h_files(ctx: Ptr, user: Ptr) -> Unit:
+    web_res_text(ctx, 200, "file:" + web_req_param(ctx, "path"))
+    return
+
+dfn h_echo(ctx: Ptr, user: Ptr) -> Unit:
+    web_res_text(ctx, 200, web_req_body(ctx))
+    return
+
+dfn h_state(ctx: Ptr, user: Ptr) -> Unit:
+    var n = web_cell_add(user, 1)
+    web_res_text(ctx, 200, "n=" + str(n))
+    return
+
+dfn h_info(ctx: Ptr, user: Ptr) -> Unit:
+    var out = web_req_method(ctx) + " " + web_req_path(ctx)
+    out = out + " q=" + web_req_query(ctx, "q")
+    out = out + " h=" + web_req_header(ctx, "X-Test")
+    out = out + " p=" + web_req_param(ctx, "id")
+    out = out + " c=" + web_req_cookie(ctx, "sid")
+    web_res_text(ctx, 200, out)
+    return
+
+dfn h_cookie(ctx: Ptr, user: Ptr) -> Unit:
+    web_res_cookie(ctx, "sid", "abc", "Path=/; HttpOnly")
+    web_res_signed_cookie(ctx, "auth", "alice", "s3cret", "Path=/")
+    web_res_text(ctx, 200, "ok")
+    return
+
+dfn h_redirect(ctx: Ptr, user: Ptr) -> Unit:
+    web_res_redirect(ctx, "/new")
+    return
+
+dfn h_none(ctx: Ptr, user: Ptr) -> Unit:
+    return
+
+dfn h_html(ctx: Ptr, user: Ptr) -> Unit:
+    var name = web_req_query(ctx, "name")
+    var page = web_render("<h1>Hi {{name}}</h1>{{{extra}}}", ["name", "extra"], [name, "<hr>"])
+    web_res_html(ctx, 200, page)
+    return
+
+dfn h_json(ctx: Ptr, user: Ptr) -> Unit:
+    var body = web_req_body(ctx)
+    if not web_json_valid(body):
+        web_res_json_error(ctx, 400, "bad json")
+        return
+    var name = web_req_json_str(ctx, "user.name")
+    var age = web_req_json_int(ctx, "user.age")
+    var ok = web_req_json_bool(ctx, "ok")
+    var item = web_req_json_str(ctx, "items.1")
+    var out = name + "|" + str(age) + "|" + str(ok) + "|" + item
+    web_res_text(ctx, 200, out)
+    return
+
+dfn h_form(ctx: Ptr, user: Ptr) -> Unit:
+    var out = web_req_form(ctx, "a") + "|" + web_req_form(ctx, "b") + "|" + web_req_form(ctx, "file")
+    web_res_text(ctx, 200, out)
+    return
+
+dfn h_parts(ctx: Ptr, user: Ptr) -> Unit:
+    var ps = web_req_parts(ctx)
+    web_res_text(ctx, 200, str(len(ps)) + "|" + http_part_get(ps, "field1"))
+    return
+
+dfn hook_auth(ctx: Ptr, user: Ptr) -> Int:
+    if web_req_header(ctx, "X-Deny") != "":
+        web_res_text(ctx, 401, "denied")
+        return 1
+    web_res_header(ctx, "X-Hook", "1")
+    return 0
+
+dfn hook_silent(ctx: Ptr, user: Ptr) -> Int:
+    return 1
+
+// --- routing / params / precedence ---
+
+var app = web_app_new()
+[unlock-memory-partial]:
+    web_get(app, "/", @addr(h_hello))
+    web_get(app, "/users/:id", @addr(h_user))
+    web_get(app, "/users/new", @addr(h_hello))
+    web_get(app, "/files/*path", @addr(h_files))
+    web_get(app, "/info/:id", @addr(h_info))
+    web_post(app, "/echo", @addr(h_echo))
+    web_route_text(app, "GET", "/health", "healthy")
+    web_route_json(app, "GET", "/info", "{\"ok\":true}")
+    web_redirect_route(app, "/old", "/health")
+    web_file(app, "GET", "/doc", "web_tmp_doc.txt")
+
+var r = web_dispatch(app, mkreq("GET", "/"))
+assert_eq_int(r.status, 200, "root status")
+assert_eq_str(r.body, "hello", "root body")
+
+r = web_dispatch(app, mkreq("GET", "/users/42"))
+assert_eq_int(r.status, 200, "param status")
+assert_eq_str(r.body, "{\"id\":\"42\"}", "param json body")
+
+r = web_dispatch(app, mkreq("GET", "/users/new"))
+assert_eq_str(r.body, "hello", "static route beats :param")
+
+r = web_dispatch(app, mkreq("GET", "/files/a/b/c.txt"))
+assert_eq_str(r.body, "file:a/b/c.txt", "wildcard captures remainder")
+
+r = web_dispatch(app, mkreq("GET", "/users/a%20b"))
+assert_eq_str(r.body, "{\"id\":\"a b\"}", "param is url-decoded")
+
+r = web_dispatch(app, mkreq("GET", "/nope"))
+assert_eq_int(r.status, 404, "unknown path 404")
+
+r = web_dispatch(app, mkreq("POST", "/health"))
+assert_eq_int(r.status, 405, "wrong method 405")
+assert_eq_str(http_header_get(r.headers, "Allow"), "GET", "405 Allow header")
+
+r = web_dispatch(app, mkreq("GET", "/health"))
+assert_eq_str(r.body, "healthy", "text route")
+
+r = web_dispatch(app, mkreq("GET", "/info"))
+assert_eq_str(http_header_get(r.headers, "Content-Type"), "application/json", "json route ctype")
+assert_eq_str(r.body, "{\"ok\":true}", "json route body")
+
+r = web_dispatch(app, mkreq("GET", "/old"))
+assert_eq_int(r.status, 302, "redirect status")
+assert_eq_str(http_header_get(r.headers, "Location"), "/health", "redirect location")
+
+r = web_dispatch(app, mkreq("HEAD", "/"))
+assert_eq_int(r.status, 200, "head status")
+assert_eq_str(r.body, "", "head drops body")
+assert_eq_str(http_header_get(r.headers, "Content-Length"), "5", "head keeps real length")
+
+// query / headers / cookies through the context
+var qreq = mkreq("GET", "/info/7?q=hello+world")
+http_header_add(qreq.headers, "X-Test", "abc")
+http_header_add(qreq.headers, "Cookie", "a=1; sid=xyz")
+r = web_dispatch(app, qreq)
+assert_eq_str(r.body, "GET /info/7 q=hello world h=abc p=7 c=xyz", "context accessors")
+
+// user pointer state (counter cell)
+var counter = web_cell_new(0)
+web_user(app, counter)
+[unlock-memory-partial]:
+    web_get(app, "/state", @addr(h_state))
+r = web_dispatch(app, mkreq("GET", "/state"))
+assert_eq_str(r.body, "n=1", "state first")
+r = web_dispatch(app, mkreq("GET", "/state"))
+assert_eq_str(r.body, "n=2", "state second")
+assert_eq_int(web_cell_get(counter), 2, "cell value")
+
+// handler without a response -> 500
+[unlock-memory-partial]:
+    web_get(app, "/none", @addr(h_none))
+r = web_dispatch(app, mkreq("GET", "/none"))
+assert_eq_int(r.status, 500, "handler no response 500")
+
+// --- middleware ---
+
+var appm = web_app_new()
+[unlock-memory-partial]:
+    web_use(appm, @addr(hook_auth))
+    web_get(appm, "/secret", @addr(h_hello))
+    web_get(appm, "/open", @addr(h_hello))
+
+r = web_dispatch(appm, mkreq("GET", "/secret"))
+assert_eq_int(r.status, 200, "hook passes")
+assert_eq_str(http_header_get(r.headers, "X-Hook"), "1", "hook header kept")
+
+var deny = mkreq("GET", "/secret")
+http_header_add(deny.headers, "X-Deny", "1")
+r = web_dispatch(appm, deny)
+assert_eq_int(r.status, 401, "hook stops request")
+assert_eq_str(r.body, "denied", "hook response")
+
+var appbad = web_app_new()
+[unlock-memory-partial]:
+    web_use(appbad, @addr(hook_silent))
+    web_get(appbad, "/x", @addr(h_hello))
+r = web_dispatch(appbad, mkreq("GET", "/x"))
+assert_eq_int(r.status, 500, "hook without response 500")
+
+// --- templates ---
+
+assert_eq_str(web_escape("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;", "html escape")
+assert_eq_str(web_escape("plain"), "plain", "escape plain unchanged")
+assert_eq_str(web_render("Hi {{name}} {{raw}} {{{raw}}} {{missing}}", ["name", "raw"], ["<b>", "<i>"]), "Hi &lt;b&gt; &lt;i&gt; <i> {{missing}}", "render escaped and raw")
+assert_eq_str(web_render_raw("<p>{{x}}</p>", ["x"], ["<b>"]), "<p><b></p>", "render raw")
+assert_eq_str(web_render("{{a}}{{a}}", ["a"], ["x"]), "xx", "render repeats")
+assert_eq_str(web_render("no placeholders", ["a"], ["x"]), "no placeholders", "render none")
+assert_eq_str(web_render("{{ a }}", ["a"], ["1"]), "1", "render trims key")
+
+[unlock-memory-partial]:
+    web_get(app, "/html", @addr(h_html))
+var hr = web_dispatch(app, mkreq("GET", "/html?name=%3Cb%3E"))
+assert_eq_int(hr.status, 200, "html status")
+assert_eq_str(http_header_get(hr.headers, "Content-Type"), "text/html; charset=utf-8", "html ctype")
+assert_eq_str(hr.body, "<h1>Hi &lt;b&gt;</h1><hr>", "html route escapes")
+
+// --- JSON ---
+
+assert_true(web_json_valid("{\"a\":[1,true,null,\"x\"]}"), "valid json")
+assert_true(web_json_valid(" 123 "), "valid number")
+assert_true(not web_json_valid("{bad}"), "invalid object")
+assert_true(not web_json_valid(""), "invalid empty")
+assert_true(not web_json_valid("[1,]"), "invalid trailing comma")
+assert_true(not web_json_valid("{\"a\":1} extra"), "invalid trailing chars")
+assert_eq_str(web_json_str("a\"b\n"), "\"a\\\"b\\n\"", "json string literal")
+
+[unlock-memory-partial]:
+    web_post(app, "/json", @addr(h_json))
+var jreq = mkreq("POST", "/json")
+jreq.body = "{\"user\":{\"name\":\"budi\",\"age\":30},\"ok\":true,\"items\":[\"a\",\"b\"]}"
+jreq.headers = http_headers_new()
+http_header_add(jreq.headers, "Content-Type", "application/json")
+r = web_dispatch(app, jreq)
+assert_eq_str(r.body, "budi|30|true|b", "json field extraction")
+
+var badj = mkreq("POST", "/json")
+badj.body = "{oops"
+r = web_dispatch(app, badj)
+assert_eq_int(r.status, 400, "bad json 400")
+assert_eq_str(r.body, "{\"error\":\"bad json\"}", "bad json error body")
+
+// --- forms and multipart ---
+
+[unlock-memory-partial]:
+    web_post(app, "/form", @addr(h_form))
+    web_post(app, "/parts", @addr(h_parts))
+var freq = mkreq("POST", "/form")
+freq.body = "a=1&b=hello+world"
+freq.headers = http_headers_new()
+http_header_add(freq.headers, "Content-Type", "application/x-www-form-urlencoded")
+r = web_dispatch(app, freq)
+assert_eq_str(r.body, "1|hello world|", "urlencoded form")
+
+var mparts: [Part] = make_array(0, Part("", "", ""))
+push(mparts, Part("field1", "", "value one"))
+push(mparts, Part("file", "a.txt", "file body"))
+var mbody = http_multipart_build(mparts, "BOUND")
+var mreq = mkreq("POST", "/form")
+mreq.body = mbody
+mreq.headers = http_headers_new()
+http_header_add(mreq.headers, "Content-Type", "multipart/form-data; boundary=BOUND")
+r = web_dispatch(app, mreq)
+assert_eq_str(r.body, "||file body", "multipart form fields")
+mreq = mkreq("POST", "/parts")
+mreq.body = mbody
+mreq.headers = http_headers_new()
+http_header_add(mreq.headers, "Content-Type", "multipart/form-data; boundary=BOUND")
+r = web_dispatch(app, mreq)
+assert_eq_str(r.body, "2|value one", "multipart parts")
+
+// --- cookies and signed values ---
+
+var appc = web_app_new()
+[unlock-memory-partial]:
+    web_get(appc, "/cookie", @addr(h_cookie))
+var creq = mkreq("GET", "/cookie")
+http_header_add(creq.headers, "Cookie", "sid=old")
+r = web_dispatch(appc, creq)
+assert_eq_str(r.body, "ok", "cookie handler")
+assert_eq_str(http_header_get(r.headers, "Set-Cookie"), "sid=abc; Path=/; HttpOnly", "set-cookie")
+var signed = web_sign("s3cret", "alice")
+assert_true(signed != "alice", "signature appended")
+assert_eq_str(web_unsign("s3cret", signed), "alice", "unsign round trip")
+assert_eq_str(web_unsign("wrong", signed), "", "unsign wrong secret")
+assert_eq_str(web_unsign("s3cret", signed + "x"), "", "unsign tampered")
+assert_eq_str(web_unsign("s3cret", "alice"), "", "unsign unsigned")
+// the handler also wrote a signed cookie; find its Set-Cookie header
+var scAuth = ""
+var hi = 0
+while hi < http_headers_len(r.headers):
+    if http_header_name(r.headers, hi) == "Set-Cookie" and http_starts_with(http_header_value(r.headers, hi), "auth="):
+        scAuth = http_header_value(r.headers, hi)
+    hi = hi + 1
+assert_true(http_starts_with(scAuth, "auth=alice."), "signed cookie written")
+var cookieVal = slice(scAuth, 5, http_find(scAuth, 59, 0))
+assert_eq_str(web_unsign("s3cret", cookieVal), "alice", "signed cookie verifies")
+
+// --- static files and file routes ---
+
+write_file("web_tmp_doc.txt", "DOC")
+write_file("web_tmp_static.txt", "STATIC")
+var apps = web_app_new()
+web_static(apps, "/st", ".")
+r = web_dispatch(apps, mkreq("GET", "/st/web_tmp_static.txt"))
+assert_eq_int(r.status, 200, "static status")
+assert_eq_str(r.body, "STATIC", "static body")
+assert_eq_str(http_header_get(r.headers, "Content-Type"), "text/plain; charset=utf-8", "static mime")
+r = web_dispatch(apps, mkreq("GET", "/st/missing.txt"))
+assert_eq_int(r.status, 404, "static missing 404")
+r = web_dispatch(apps, mkreq("GET", "/st/../velo.toml"))
+assert_eq_int(r.status, 400, "static traversal 400")
+r = web_dispatch(apps, mkreq("GET", "/st/web_tmp_static.txt?x=1"))
+assert_eq_str(r.body, "STATIC", "static ignores query")
+
+r = web_dispatch(app, mkreq("GET", "/doc"))
+assert_eq_int(r.status, 200, "file route status")
+assert_eq_str(r.body, "DOC", "file route body")
+var etag = http_header_get(r.headers, "ETag")
+assert_true(etag != "", "file route etag")
+var ifreq = mkreq("GET", "/doc")
+http_header_add(ifreq.headers, "If-None-Match", etag)
+r = web_dispatch(app, ifreq)
+assert_eq_int(r.status, 304, "file route 304")
+
+// --- loopback server: task-per-connection, keep-alive, shutdown ---
+
+struct ServeArg:
+    lfd: Int
+    stop: Ptr
+
+dfn serve_worker(arg: Ptr) -> Unit:
+    var lfd = 0
+    var stop = web_null()
+    [unlock-memory-partial]:
+        lfd = @load_u64(arg)
+        stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
+    var sa = web_app_new()
+    web_route_text(sa, "GET", "/ping", "pong")
+    [unlock-memory-partial]:
+        web_get(sa, "/user/:id", @addr(h_user))
+    sa.keepMax = 4
+    sa.lim.timeoutMs = 300
+    web_serve_fd_until(sa, lfd, stop)
+    return
+
+var port = 18990
+var lfd = http_listen(port)
+var stop = web_stop_new()
+var sarg = ServeArg(lfd, stop)
+var sh = web_null()
+[unlock-memory-partial]:
+    sh = @task_spawn(@addr(serve_worker), @addr(sarg), 16)
+@sleep_ms(50)
+var resp1 = http_get(port, "/ping")
+assert_eq_int(resp1.status, 200, "server get status")
+assert_eq_str(resp1.body, "pong", "server get body")
+var resp2 = http_get(port, "/user/99")
+assert_eq_str(resp2.body, "{\"id\":\"99\"}", "server route param")
+
+// keep-alive: two requests on one connection
+var fd = net.net_connect(port)
+assert_true(fd >= 0, "client connected")
+var two = "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /user/5 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+net.net_write_all(fd, @str_ptr(two), len(two))
+var ka1 = http_read_response(fd)
+var ka2 = http_read_response(fd)
+net.net_close(fd)
+assert_eq_int(ka1.status, 200, "keep-alive first status")
+assert_eq_str(ka1.body, "pong", "keep-alive first body")
+assert_eq_int(ka2.status, 200, "keep-alive second status")
+assert_eq_str(ka2.body, "{\"id\":\"5\"}", "keep-alive second body")
+assert_eq_str(http_header_get(ka1.headers, "Connection"), "keep-alive", "keep-alive header")
+
+web_stop_set(stop)
+tk.task_join(sh)
+
+remove_file("web_tmp_doc.txt")
+remove_file("web_tmp_static.txt")
+println("web_test: ok")

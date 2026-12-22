@@ -1,0 +1,23 @@
+// pkg:web - sites and APIs for Velocode, in pure Velo.
+//
+//   import "pkg:web" as web
+//
+//   dfn hello(ctx: Ptr, user: Ptr) -> Unit:
+//       web.web_res_text(ctx, 200, "hello " + web.web_req_query(ctx, "name"))
+//       return
+//
+//   var app = web.web_app_new()
+//   web.web_get(app, "/", @addr(hello))
+//   web.web_route_json(app, "GET", "/health", "{\"ok\":true}")
+//   web.web_serve(app, 8080)
+//
+// The entry re-exports the modules:
+//   app.velo       routes, context handle, request/response helpers, JSON
+//   template.velo  HTML escaping and {{placeholder}} rendering
+//   session.velo   HMAC-signed cookie values
+//   server.velo    task-per-connection server loop and shared Int cells
+
+import "app.velo"
+import "template.velo"
+import "session.velo"
+import "server.velo"

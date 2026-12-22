@@ -1,0 +1,195 @@
+// pkg:web server loop: task-per-connection HTTP/1.1 with keep-alive.
+//
+// web_serve(app, port) listens and serves forever. web_serve_until(app, port,
+// stop) stops when the stop cell (web_stop_set / web_stop_new) is set: the
+// accept loop is cancelled, the listener closes, and in-flight connections
+// finish their current request before the function returns.
+//
+// Concurrency is cooperative: each accepted connection runs in its own task
+// and suspends in std:net I/O waits, so many connections are served from one
+// thread without blocking each other. Each task owns a fresh arena; a
+// connection closes after app.keepMax requests, which bounds that arena.
+//
+// Note on shutdown: an idle keep-alive connection is blocked in its request
+// read until app.lim.timeoutMs expires (5000 ms by default); set a shorter
+// timeout (or 0 to disable timeouts) according to your deployment.
+
+import "pkg:http"
+import "std:net" as net
+import "std:task" as tk
+import "app.velo"
+
+struct ConnArg:
+    fd: Int
+    app: Ptr
+    stop: Ptr
+    active: Ptr
+
+struct AccArg:
+    lfd: Int
+    app: Ptr
+    stop: Ptr
+    active: Ptr
+
+struct AppSlot:
+    a: App
+
+// web_app_of views an App pointer as the live App (aliases the same data).
+dfn web_app_of(p: Ptr) -> App:
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    var t = AppSlot(web_app_new())
+    [unlock-memory-partial]:
+        @store_u64(@addr(t), bits)
+    return t.a
+
+// --- shared Int cells (task-shared state, counters, shutdown flags) ---
+
+dfn web_cell_new(v: Int) -> Ptr:
+    var p = @alloc(8)
+    [unlock-memory-partial]:
+        @store_u64(p, v)
+    return p
+
+dfn web_cell_get(p: Ptr) -> Int:
+    var v = 0
+    [unlock-memory-partial]:
+        v = @atomic_add(p, 0)
+    return v
+
+// web_cell_add adds d and returns the new value.
+dfn web_cell_add(p: Ptr, d: Int) -> Int:
+    var old = 0
+    [unlock-memory-partial]:
+        old = @atomic_add(p, d)
+    return old + d
+
+dfn web_cell_set(p: Ptr, v: Int) -> Unit:
+    [unlock-memory-partial]:
+        @store_u64(p, v)
+    return
+
+dfn web_stop_new() -> Ptr:
+    return web_cell_new(0)
+
+dfn web_stop_set(p: Ptr) -> Unit:
+    web_cell_set(p, 1)
+    return
+
+dfn web_stop_get(p: Ptr) -> Int:
+    return web_cell_get(p)
+
+// --- connection handling ---
+
+dfn web_wants_keep(req: Request) -> Bool:
+    var c = http_lower(http_header_get(req.headers, "Connection"))
+    if http_contains(c, "close"):
+        return false
+    if req.version == "HTTP/1.0":
+        return http_contains(c, "keep-alive")
+    return true
+
+dfn web_serve_conn_ptr(appPtr: Ptr, fd: Int, stop: Ptr) -> Unit:
+    var app = web_app_of(appPtr)
+    var served = 0
+    var open = 1
+    while open == 1 and served < app.keepMax:
+        var req = http_read_request_lim(fd, app.lim)
+        if req.bad == 0 - 1:
+            open = 0
+        else:
+            var resp = Response(0, "", http_headers_new(), "")
+            if req.bad != 0:
+                resp = http_response(req.bad, "")
+            else:
+                resp = web_dispatch(app, req)
+            var keep = req.bad == 0 and web_wants_keep(req) and served + 1 < app.keepMax and web_stop_get(stop) == 0
+            if keep:
+                http_header_set(resp.headers, "Connection", "keep-alive")
+            else:
+                http_header_set(resp.headers, "Connection", "close")
+            var wr = http_send_response(fd, resp)
+            served = served + 1
+            if not keep or wr < 0:
+                open = 0
+    http_close(fd)
+    return
+
+dfn web_conn_task(arg: Ptr) -> Unit:
+    var fd = 0
+    var app = web_null()
+    var stop = web_null()
+    var active = web_null()
+    [unlock-memory-partial]:
+        fd = @load_u64(arg)
+        app = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
+        stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 16)))
+        active = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 24)))
+    web_serve_conn_ptr(app, fd, stop)
+    web_cell_add(active, 0 - 1)
+    return
+
+dfn web_accept_task(arg: Ptr) -> Unit:
+    var lfd = 0
+    var app = web_null()
+    var stop = web_null()
+    var active = web_null()
+    [unlock-memory-partial]:
+        lfd = @load_u64(arg)
+        app = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 8)))
+        stop = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 16)))
+        active = @pfrombits(@load_u64(@pfrombits(@pbits(arg) + 24)))
+    while web_stop_get(stop) == 0:
+        var c = http_accept(lfd)
+        if c < 0:
+            return
+        web_cell_add(active, 1)
+        var job = ConnArg(c, app, stop, active)
+        [unlock-memory-partial]:
+            var hh = @task_spawn(@addr(web_conn_task), @addr(job), 32)
+    return
+
+// web_serve_until serves until stop is set, then closes the listener and
+// waits for active connections to finish.
+// web_serve_fd_until serves on an already-listening descriptor until stop is
+// set, then cancels the accept loop, closes the descriptor and waits for
+// active connections to finish. Listening is separated from serving so a
+// caller can bind in the main task and serve from a spawned task.
+dfn web_serve_fd_until(app: App, fd: Int, stop: Ptr) -> Unit:
+    var active = web_cell_new(0)
+    var appPtr = web_null()
+    [unlock-memory-partial]:
+        appPtr = @addr(app)
+    var arg = AccArg(fd, appPtr, stop, active)
+    var handle = web_null()
+    [unlock-memory-partial]:
+        handle = @task_spawn(@addr(web_accept_task), @addr(arg), 32)
+    while web_stop_get(stop) == 0:
+        @sleep_ms(5)
+    tk.task_cancel(handle)
+    tk.task_join(handle)
+    http_close(fd)
+    while web_cell_get(active) > 0:
+        @sleep_ms(2)
+    return
+
+// web_serve_fd listens forever on an already-listening descriptor.
+dfn web_serve_fd(app: App, fd: Int) -> Unit:
+    var stop = web_stop_new()
+    web_serve_fd_until(app, fd, stop)
+    return
+
+// web_serve_until listens on port and serves until stop is set.
+dfn web_serve_until(app: App, port: Int, stop: Ptr) -> Unit:
+    var lfd = http_listen(port)
+    if lfd < 0:
+        panic("web: cannot listen on port " + str(port))
+    web_serve_fd_until(app, lfd, stop)
+    return
+
+// web_serve listens on port and serves forever.
+dfn web_serve(app: App, port: Int) -> Unit:
+    var stop = web_stop_new()
+    web_serve_until(app, port, stop)
+    return

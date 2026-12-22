@@ -1,0 +1,14 @@
+# pkg:web
+# This manifest points at the package entry (src/web.velo); the web package
+# builds on pkg:http and pkg:crypto.
+[package]
+name = "web"
+version = "0.1.0"
+description = "Routing, handlers, templates, JSON, cookies and a concurrent server for building sites and APIs in pure Velo."
+type = "lib"
+entry = "src/web.velo"
+src = "src"
+
+[dependencies]
+http = "github:ZFOURTYONE2716/velo-http"
+crypto = "github:ZFOURTYONE2716/velo-crypto"

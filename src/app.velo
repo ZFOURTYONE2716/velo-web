@@ -1,0 +1,773 @@
+// pkg:web application layer: routes, request context, handlers and dispatch.
+//
+// Velo has no closures or function values: a handler is a top-level function
+// passed by address (@addr(handler)) and called through @call_ptr with two
+// pointer arguments:
+//
+//   dfn handler(ctx: Ptr, user: Ptr) -> Unit:
+//       var id = web_req_param(ctx, "id")
+//       web_res_text(ctx, 200, "user " + id)
+//       return
+//
+// `ctx` is a handle to the request/response context: the web_req_* functions
+// read it and the web_res_* functions fill the response. `user` is the
+// application pointer set with web_user(app, p), for your own state.
+//
+// Routes can also be plain data (text, JSON, file, static directory,
+// redirect) so a static site or a small JSON API needs no callbacks at all.
+
+import "pkg:http"
+import "std:json"
+import "template.velo"
+import "session.velo"
+
+// Route kinds.
+const WEB_HANDLER = 1
+const WEB_TEXT = 2
+const WEB_JSON = 3
+const WEB_FILE = 4
+const WEB_STATIC = 5
+const WEB_REDIRECT = 6
+
+struct Hook:
+    handler: Ptr
+
+struct Route:
+    method: Str
+    pattern: Str
+    kind: Int
+    handler: Ptr
+    target: Str
+
+struct App:
+    routes: [Route]
+    hooks: [Hook]
+    // Requests served on one keep-alive connection before it closes. Each
+    // connection task has a fixed arena, so this bounds its memory.
+    keepMax: Int
+    lim: Limits
+    user: Ptr
+
+// Ctx is the handler context. The field order is the layout handlers see
+// through the Ptr handle; all access goes through web_req_*/web_res_*.
+struct Ctx:
+    req: Request
+    resp: Response
+    params: Params
+    handled: Int
+    user: Ptr
+
+// CtxSlot lets a Ptr handle be viewed as a Ctx without a cast intrinsic:
+// struct values are pointers to their data, so writing the handle bits into
+// the slot's only field and reading it back as Ctx aliases the same data.
+struct CtxSlot:
+    c: Ctx
+
+// web_null is a null Ptr (used when no user pointer is set).
+dfn web_null() -> Ptr:
+    var p = @str_ptr("")
+    [unlock-memory-partial]:
+        p = @pfrombits(0)
+    return p
+
+dfn web_empty_route() -> Route:
+    return Route("", "", 0, web_null(), "")
+
+dfn web_empty_hook() -> Hook:
+    return Hook(web_null())
+
+dfn web_app_new() -> App:
+    // timeoutMs = 0 (no idle read timeout): the codec's timeout path polls
+    // per byte, which serialises concurrent connection tasks on Windows.
+    // Set app.lim.timeoutMs when you need idle keep-alive connections to
+    // close on their own (see README).
+    return App(make_array(0, web_empty_route()), make_array(0, web_empty_hook()), 128, Limits(HTTP_MAX_HEAD, HTTP_MAX_BODY, 8192, 0), web_null())
+
+// web_user sets the pointer handed to every handler and hook as `user`.
+dfn web_user(app: App, p: Ptr) -> Unit:
+    app.user = p
+    return
+
+// --- route registration ---
+
+dfn web_route(app: App, method: Str, pattern: Str, handler: Ptr) -> Unit:
+    push(app.routes, Route(method, pattern, WEB_HANDLER, handler, ""))
+    return
+
+dfn web_get(app: App, pattern: Str, handler: Ptr) -> Unit:
+    web_route(app, "GET", pattern, handler)
+    return
+
+dfn web_post(app: App, pattern: Str, handler: Ptr) -> Unit:
+    web_route(app, "POST", pattern, handler)
+    return
+
+dfn web_put(app: App, pattern: Str, handler: Ptr) -> Unit:
+    web_route(app, "PUT", pattern, handler)
+    return
+
+dfn web_delete(app: App, pattern: Str, handler: Ptr) -> Unit:
+    web_route(app, "DELETE", pattern, handler)
+    return
+
+dfn web_patch(app: App, pattern: Str, handler: Ptr) -> Unit:
+    web_route(app, "PATCH", pattern, handler)
+    return
+
+dfn web_any(app: App, pattern: Str, handler: Ptr) -> Unit:
+    web_route(app, "*", pattern, handler)
+    return
+
+// web_use registers a middleware hook: fn(ctx: Ptr, user: Ptr) -> Int.
+// Hooks run in registration order before route matching; a nonzero return
+// stops the chain (the hook must have set a response, or the client gets 500).
+dfn web_use(app: App, handler: Ptr) -> Unit:
+    push(app.hooks, Hook(handler))
+    return
+
+dfn web_route_text(app: App, method: Str, pattern: Str, body: Str) -> Unit:
+    push(app.routes, Route(method, pattern, WEB_TEXT, web_null(), body))
+    return
+
+dfn web_route_json(app: App, method: Str, pattern: Str, body: Str) -> Unit:
+    push(app.routes, Route(method, pattern, WEB_JSON, web_null(), body))
+    return
+
+dfn web_file(app: App, method: Str, pattern: Str, path: Str) -> Unit:
+    push(app.routes, Route(method, pattern, WEB_FILE, web_null(), path))
+    return
+
+// web_static serves files under prefix from dir (GET/HEAD). The prefix is
+// matched at a path boundary ("/static" matches "/static" and "/static/x").
+// Missing files answer 404; a ".." segment, colon or absolute remainder
+// answers 400.
+dfn web_static(app: App, prefix: Str, dir: Str) -> Unit:
+    push(app.routes, Route("GET", prefix, WEB_STATIC, web_null(), dir))
+    return
+
+dfn web_redirect_route(app: App, pattern: Str, location: Str) -> Unit:
+    push(app.routes, Route("GET", pattern, WEB_REDIRECT, web_null(), location))
+    return
+
+// --- context handle ---
+
+dfn web_ctx_blank() -> Ctx:
+    return Ctx(Request("", "", "", http_headers_new(), "", 0), Response(200, "OK", http_headers_new(), ""), http_params_new(), 0, web_null())
+
+// web_ctx_of views the handle as the live Ctx (mutations write through).
+dfn web_ctx_of(p: Ptr) -> Ctx:
+    var bits = 0
+    [unlock-memory-partial]:
+        bits = @pbits(p)
+    var t = CtxSlot(web_ctx_blank())
+    [unlock-memory-partial]:
+        @store_u64(@addr(t), bits)
+    return t.c
+
+// web_invoke calls a handler/hook pointer with (ctx, user).
+dfn web_invoke(handler: Ptr, ctxPtr: Ptr, user: Ptr) -> Int:
+    var rc = 0
+    [unlock-memory-partial]:
+        rc = @call_ptr(handler, ctxPtr, user)
+    return rc
+
+// --- request accessors ---
+
+dfn web_req_method(ctx: Ptr) -> Str:
+    return web_ctx_of(ctx).req.method
+
+dfn web_req_target(ctx: Ptr) -> Str:
+    return web_ctx_of(ctx).req.target
+
+dfn web_req_path(ctx: Ptr) -> Str:
+    return http_path(web_ctx_of(ctx).req.target)
+
+dfn web_req_query(ctx: Ptr, name: Str) -> Str:
+    return http_query_get(web_ctx_of(ctx).req.target, name)
+
+dfn web_req_query_all(ctx: Ptr) -> Params:
+    return http_params_parse(http_query(web_ctx_of(ctx).req.target))
+
+// web_req_param returns a captured route parameter (":name" or "*name"),
+// URL-decoded for ":name"; "" when the route has no such parameter.
+dfn web_req_param(ctx: Ptr, name: Str) -> Str:
+    return http_param_get(web_ctx_of(ctx).params, name)
+
+dfn web_req_header(ctx: Ptr, name: Str) -> Str:
+    return http_header_get(web_ctx_of(ctx).req.headers, name)
+
+dfn web_req_has_header(ctx: Ptr, name: Str) -> Bool:
+    return http_header_has(web_ctx_of(ctx).req.headers, name)
+
+// web_req_body returns the request body, decoding gzip when the client sent
+// Content-Encoding: gzip (an invalid stream yields "").
+dfn web_req_body(ctx: Ptr) -> Str:
+    var c = web_ctx_of(ctx)
+    var ce = http_lower(http_header_get(c.req.headers, "Content-Encoding"))
+    if http_contains(ce, "gzip"):
+        var err: [Str] = make_array(1, "")
+        return gzip_decode_or_err(c.req.body, err)
+    return c.req.body
+
+dfn web_req_cookie(ctx: Ptr, name: Str) -> Str:
+    return http_cookie_get(web_ctx_of(ctx).req, name)
+
+// web_req_signed_cookie reads a cookie written by web_res_signed_cookie and
+// returns its value, or "" when missing or tampered with.
+dfn web_req_signed_cookie(ctx: Ptr, name: Str, secret: Str) -> Str:
+    return web_unsign(secret, web_req_cookie(ctx, name))
+
+// web_req_form reads one field from an application/x-www-form-urlencoded or
+// multipart/form-data body.
+dfn web_req_form(ctx: Ptr, name: Str) -> Str:
+    var c = web_ctx_of(ctx)
+    var ctype = http_header_get(c.req.headers, "Content-Type")
+    if http_contains(http_lower(ctype), "multipart/form-data"):
+        return http_part_get(http_multipart_parse(ctype, c.req.body), name)
+    return http_param_get(http_params_parse(c.req.body), name)
+
+// web_req_parts returns the multipart parts of the body (empty when the
+// body is not multipart/form-data).
+dfn web_req_parts(ctx: Ptr) -> [Part]:
+    var c = web_ctx_of(ctx)
+    var ctype = http_header_get(c.req.headers, "Content-Type")
+    if not http_contains(http_lower(ctype), "multipart/form-data"):
+        return make_array(0, Part("", "", ""))
+    return http_multipart_parse(ctype, c.req.body)
+
+// --- response builders ---
+
+dfn web_res_send(ctx: Ptr, status: Int, ctype: Str, body: Str) -> Unit:
+    var c = web_ctx_of(ctx)
+    c.resp.status = status
+    c.resp.reason = http_reason(status)
+    c.resp.body = body
+    if len(ctype) > 0:
+        http_header_set(c.resp.headers, "Content-Type", ctype)
+    c.handled = 1
+    return
+
+dfn web_res_text(ctx: Ptr, status: Int, body: Str) -> Unit:
+    web_res_send(ctx, status, "text/plain; charset=utf-8", body)
+
+dfn web_res_html(ctx: Ptr, status: Int, body: Str) -> Unit:
+    web_res_send(ctx, status, "text/html; charset=utf-8", body)
+
+dfn web_res_json(ctx: Ptr, status: Int, body: Str) -> Unit:
+    web_res_send(ctx, status, "application/json", body)
+
+// web_res_json_error sends {"error": message} with the given status.
+dfn web_res_json_error(ctx: Ptr, status: Int, message: Str) -> Unit:
+    web_res_json(ctx, status, "{\"error\":" + jsonEscapeStr(message) + "}")
+    return
+
+// web_res_status sets only the status (204, 304, ...) and marks the
+// response handled; the body stays empty.
+dfn web_res_status(ctx: Ptr, status: Int) -> Unit:
+    var c = web_ctx_of(ctx)
+    c.resp.status = status
+    c.resp.reason = http_reason(status)
+    c.handled = 1
+    return
+
+// web_res_header sets a response header; it does not mark the response
+// handled, so a middleware can add headers before the route runs.
+dfn web_res_header(ctx: Ptr, name: Str, value: Str) -> Unit:
+    http_header_set(web_ctx_of(ctx).resp.headers, name, value)
+    return
+
+dfn web_res_header_add(ctx: Ptr, name: Str, value: Str) -> Unit:
+    http_header_add(web_ctx_of(ctx).resp.headers, name, value)
+    return
+
+dfn web_res_cookie(ctx: Ptr, name: Str, value: Str, attrs: Str) -> Unit:
+    var c = web_ctx_of(ctx)
+    http_cookie_add(c.resp, name, value, attrs)
+    return
+
+// web_res_signed_cookie writes value signed with secret.
+dfn web_res_signed_cookie(ctx: Ptr, name: Str, value: Str, secret: Str, attrs: Str) -> Unit:
+    web_res_cookie(ctx, name, web_sign(secret, value), attrs)
+    return
+
+dfn web_res_redirect_status(ctx: Ptr, status: Int, location: Str) -> Unit:
+    var c = web_ctx_of(ctx)
+    c.resp.status = status
+    c.resp.reason = http_reason(status)
+    c.resp.body = ""
+    http_header_set(c.resp.headers, "Location", location)
+    c.handled = 1
+    return
+
+dfn web_res_redirect(ctx: Ptr, location: Str) -> Unit:
+    web_res_redirect_status(ctx, 302, location)
+    return
+
+// --- JSON ---
+
+// web_json_str returns s as a quoted, escaped JSON string literal.
+dfn web_json_str(s: Str) -> Str:
+    return jsonEscapeStr(s)
+
+dfn web_json_ws(s: Str, i: Int) -> Int:
+    while i < len(s) and (s[i] == 32 or s[i] == 9 or s[i] == 10 or s[i] == 13):
+        i = i + 1
+    return i
+
+// web_json_scan_value validates one JSON value starting at i and returns the
+// index just past it, or -1 when malformed.
+dfn web_json_scan_value(s: Str, i: Int, depth: Int) -> Int:
+    if depth > 128:
+        return 0 - 1
+    i = web_json_ws(s, i)
+    if i >= len(s):
+        return 0 - 1
+    var c = s[i]
+    if c == 34:
+        i = i + 1
+        while i < len(s):
+            var d = s[i]
+            if d == 34:
+                return i + 1
+            if d == 92:
+                i = i + 1
+                if i >= len(s):
+                    return 0 - 1
+                var e = s[i]
+                if e == 117:
+                    if i + 4 >= len(s):
+                        return 0 - 1
+                    var k = 1
+                    while k <= 4:
+                        var hc = s[i + k]
+                        if not ((hc >= 48 and hc <= 57) or (hc >= 65 and hc <= 70) or (hc >= 97 and hc <= 102)):
+                            return 0 - 1
+                        k = k + 1
+                    i = i + 4
+                elif e == 34 or e == 92 or e == 47 or e == 98 or e == 102 or e == 110 or e == 114 or e == 116:
+                    i = i + 0
+                else:
+                    return 0 - 1
+            elif d < 32:
+                return 0 - 1
+            i = i + 1
+        return 0 - 1
+    if c == 123:
+        i = web_json_ws(s, i + 1)
+        if i < len(s) and s[i] == 125:
+            return i + 1
+        while true:
+            i = web_json_ws(s, i)
+            if i >= len(s) or s[i] != 34:
+                return 0 - 1
+            i = web_json_scan_value(s, i, depth + 1)
+            if i < 0:
+                return 0 - 1
+            i = web_json_ws(s, i)
+            if i >= len(s) or s[i] != 58:
+                return 0 - 1
+            i = web_json_scan_value(s, i + 1, depth + 1)
+            if i < 0:
+                return 0 - 1
+            i = web_json_ws(s, i)
+            if i >= len(s):
+                return 0 - 1
+            if s[i] == 44:
+                i = i + 1
+            elif s[i] == 125:
+                return i + 1
+            else:
+                return 0 - 1
+    if c == 91:
+        i = web_json_ws(s, i + 1)
+        if i < len(s) and s[i] == 93:
+            return i + 1
+        while true:
+            i = web_json_scan_value(s, i, depth + 1)
+            if i < 0:
+                return 0 - 1
+            i = web_json_ws(s, i)
+            if i >= len(s):
+                return 0 - 1
+            if s[i] == 44:
+                i = i + 1
+            elif s[i] == 93:
+                return i + 1
+            else:
+                return 0 - 1
+    if c == 116:
+        if i + 4 <= len(s) and slice(s, i, i + 4) == "true":
+            return i + 4
+        return 0 - 1
+    if c == 102:
+        if i + 5 <= len(s) and slice(s, i, i + 5) == "false":
+            return i + 5
+        return 0 - 1
+    if c == 110:
+        if i + 4 <= len(s) and slice(s, i, i + 4) == "null":
+            return i + 4
+        return 0 - 1
+    if s[i] == 45:
+        i = i + 1
+    if i >= len(s):
+        return 0 - 1
+    if s[i] == 48:
+        i = i + 1
+    elif s[i] >= 49 and s[i] <= 57:
+        while i < len(s) and s[i] >= 48 and s[i] <= 57:
+            i = i + 1
+    else:
+        return 0 - 1
+    if i < len(s) and s[i] == 46:
+        i = i + 1
+        if i >= len(s) or s[i] < 48 or s[i] > 57:
+            return 0 - 1
+        while i < len(s) and s[i] >= 48 and s[i] <= 57:
+            i = i + 1
+    if i < len(s) and (s[i] == 101 or s[i] == 69):
+        i = i + 1
+        if i < len(s) and (s[i] == 43 or s[i] == 45):
+            i = i + 1
+        if i >= len(s) or s[i] < 48 or s[i] > 57:
+            return 0 - 1
+        while i < len(s) and s[i] >= 48 and s[i] <= 57:
+            i = i + 1
+    return i
+
+// web_json_valid reports whether s is one complete JSON document. It never
+// panics, so an API handler can answer 400 before calling json.parse.
+dfn web_json_valid(s: Str) -> Bool:
+    var end = web_json_scan_value(s, 0, 0)
+    if end < 0:
+        return false
+    return web_json_ws(s, end) == len(s)
+
+// web_json_parse parses JSON, returning Json.Null for an empty or malformed
+// body instead of panicking.
+dfn web_json_parse(s: Str) -> Json:
+    if not web_json_valid(s):
+        return Json.Null
+    return parse(s)
+
+dfn web_is_digits(s: Str) -> Bool:
+    if len(s) == 0:
+        return false
+    var i = 0
+    while i < len(s):
+        if s[i] < 48 or s[i] > 57:
+            return false
+        i = i + 1
+    return true
+
+// web_json_path walks an object/array by a dotted path ("user.name", "items.0").
+dfn web_json_path(v: Json, path: Str) -> Json:
+    if len(path) == 0:
+        return v
+    var cur = v
+    var start = 0
+    var i = 0
+    while i <= len(path):
+        if i == len(path) or path[i] == 46:
+            var seg = slice(path, start, i)
+            if is_obj(cur):
+                cur = obj_get(cur, seg)
+            elif is_arr(cur) and web_is_digits(seg):
+                var idx = http_parse_dec(seg)
+                if idx >= 0 and idx < arr_len(cur):
+                    cur = arr_at(cur, idx)
+                else:
+                    cur = Json.Null
+            else:
+                cur = Json.Null
+            start = i + 1
+        i = i + 1
+    return cur
+
+// web_req_json parses the request body and returns the value at path
+// ("" or a dotted path), or Json.Null when the body is not valid JSON.
+dfn web_req_json(ctx: Ptr, path: Str) -> Json:
+    var body = web_req_body(ctx)
+    if not web_json_valid(body):
+        return Json.Null
+    return web_json_path(parse(body), path)
+
+dfn web_req_json_str(ctx: Ptr, path: Str) -> Str:
+    var v = web_req_json(ctx, path)
+    if is_str(v):
+        return as_str(v)
+    return ""
+
+dfn web_req_json_int(ctx: Ptr, path: Str) -> Int:
+    var v = web_req_json(ctx, path)
+    if is_int(v):
+        return as_int(v)
+    if is_float(v):
+        return int(as_float(v))
+    return 0
+
+dfn web_req_json_bool(ctx: Ptr, path: Str) -> Bool:
+    var v = web_req_json(ctx, path)
+    if is_bool(v):
+        return as_bool(v)
+    return false
+
+// web_req_json_has reports whether path resolves to a non-null value.
+dfn web_req_json_has(ctx: Ptr, path: Str) -> Bool:
+    return not is_null(web_req_json(ctx, path))
+
+// --- route matching ---
+
+// web_split_path splits "/a/b" into ["a", "b"]; "/" and "" yield [].
+dfn web_split_path(s: Str) -> [Str]:
+    var out: [Str] = make_array(0, "")
+    var n = len(s)
+    if n == 0:
+        return out
+    var i = 0
+    if s[0] == 47:
+        i = 1
+    if i >= n:
+        return out
+    var start = i
+    while i <= n:
+        if i == n or s[i] == 47:
+            push(out, slice(s, start, i))
+            start = i + 1
+        i = i + 1
+    return out
+
+// web_prefix_ok matches a static prefix at a path boundary.
+dfn web_prefix_ok(prefix: Str, path: Str) -> Bool:
+    if len(path) < len(prefix):
+        return false
+    if slice(path, 0, len(prefix)) != prefix:
+        return false
+    if len(path) == len(prefix):
+        return true
+    if len(prefix) > 0:
+        if prefix[len(prefix) - 1] == 47:
+            return true
+    return path[len(prefix)] == 47
+
+dfn web_method_ok(routeMethod: Str, method: Str) -> Bool:
+    if routeMethod == "*":
+        return true
+    return routeMethod == method
+
+// web_match_parts matches a pattern against a path and returns a
+// specificity score (static segment 4, :param 2, *wildcard 1), or -1.
+// When capture is true, ":name" (URL-decoded) and "*name" (raw remainder)
+// values are added to params.
+dfn web_match_parts(pat: Str, path: Str, params: Params, capture: Bool) -> Int:
+    var ps = web_split_path(pat)
+    var xs = web_split_path(path)
+    var score = 0
+    var pi = 0
+    var xi = 0
+    while pi < len(ps):
+        var seg = ps[pi]
+        if len(seg) > 0 and seg[0] == 42:
+            if pi != len(ps) - 1:
+                return 0 - 1
+            if capture:
+                var rest = ""
+                var k = xi
+                while k < len(xs):
+                    if k > xi:
+                        rest = rest + "/"
+                    rest = rest + xs[k]
+                    k = k + 1
+                http_params_add(params, slice(seg, 1, len(seg)), rest)
+            score = score + 1
+            xi = len(xs)
+            pi = pi + 1
+        elif len(seg) > 0 and seg[0] == 58:
+            if xi >= len(xs) or len(xs[xi]) == 0:
+                return 0 - 1
+            if capture:
+                http_params_add(params, slice(seg, 1, len(seg)), http_url_decode(xs[xi]))
+            score = score + 2
+            pi = pi + 1
+            xi = xi + 1
+        else:
+            if xi >= len(xs) or xs[xi] != seg:
+                return 0 - 1
+            score = score + 4
+            pi = pi + 1
+            xi = xi + 1
+    if xi != len(xs):
+        return 0 - 1
+    if score == 0:
+        return 1
+    return score
+
+// web_find_route picks the best route index for method+path: exact/pattern
+// routes by specificity, otherwise the longest matching static prefix.
+// Returns -1 when nothing matches.
+dfn web_find_route(app: App, method: Str, path: Str) -> Int:
+    var best = 0 - 1
+    var bestScore = 0 - 1
+    var staticBest = 0 - 1
+    var staticLen = 0 - 1
+    var scratch = http_params_new()
+    var i = 0
+    while i < len(app.routes):
+        var r = app.routes[i]
+        if web_method_ok(r.method, method):
+            if r.kind == WEB_STATIC:
+                if web_prefix_ok(r.pattern, path) and len(r.pattern) > staticLen:
+                    staticBest = i
+                    staticLen = len(r.pattern)
+            else:
+                var sc = web_match_parts(r.pattern, path, scratch, false)
+                if sc >= 0 and sc > bestScore:
+                    best = i
+                    bestScore = sc
+        i = i + 1
+    if best >= 0:
+        return best
+    return staticBest
+
+dfn web_has_method(allowed: Str, m: Str) -> Bool:
+    return http_contains(" " + allowed + " ", " " + m + " ")
+
+// web_safe_rel rejects path traversal and Windows escapes for static files.
+dfn web_safe_rel(rel: Str) -> Bool:
+    if len(rel) > 0:
+        if rel[0] == 47 or rel[0] == 92:
+            return false
+    if http_find(rel, 58, 0) >= 0:
+        return false
+    var start = 0
+    var i = 0
+    while i <= len(rel):
+        if i == len(rel) or rel[i] == 47 or rel[i] == 92:
+            if slice(rel, start, i) == "..":
+                return false
+            start = i + 1
+        i = i + 1
+    return true
+
+dfn web_join(root: Str, rel: Str) -> Str:
+    if len(root) == 0:
+        return rel
+    var last = root[len(root) - 1]
+    if last == 47 or last == 92:
+        return root + rel
+    return root + "/" + rel
+
+// --- dispatch ---
+
+dfn web_default_error(ctxPtr: Ptr, status: Int, msg: Str) -> Unit:
+    var c = web_ctx_of(ctxPtr)
+    if not http_header_has(c.resp.headers, "Content-Type"):
+        http_header_set(c.resp.headers, "Content-Type", "text/plain; charset=utf-8")
+    c.resp.status = status
+    c.resp.reason = http_reason(status)
+    c.resp.body = msg
+    c.handled = 1
+    return
+
+// web_take_response copies a codec-built Response into the context,
+// preserving headers a middleware may already have set.
+dfn web_take_response(ctxPtr: Ptr, r: Response) -> Unit:
+    var c = web_ctx_of(ctxPtr)
+    c.resp.status = r.status
+    c.resp.reason = r.reason
+    c.resp.body = r.body
+    var i = 0
+    while i < len(r.headers.names):
+        http_header_set(c.resp.headers, r.headers.names[i], r.headers.values[i])
+        i = i + 1
+    c.handled = 1
+    return
+
+dfn web_serve_static(ctxPtr: Ptr, root: Str, prefix: Str, path: Str, req: Request) -> Unit:
+    var rel = slice(path, len(prefix), len(path))
+    while len(rel) > 0 and (rel[0] == 47 or rel[0] == 92):
+        rel = slice(rel, 1, len(rel))
+    rel = http_url_decode(rel)
+    if not web_safe_rel(rel):
+        web_res_text(ctxPtr, 400, "bad path")
+        return
+    if len(rel) == 0:
+        rel = "index.html"
+    var fr = http_serve_file(req, web_join(root, rel))
+    if fr.status == 404:
+        web_default_error(ctxPtr, 404, "not found")
+        return
+    web_take_response(ctxPtr, fr)
+    return
+
+// web_dispatch turns a parsed request into a response. It is pure (no
+// sockets), so tests can drive it directly.
+dfn web_dispatch(app: App, req: Request) -> Response:
+    if req.bad != 0:
+        return http_response(req.bad, "")
+    var isHead = req.method == "HEAD"
+    var method = req.method
+    if isHead:
+        method = "GET"
+    var ctx = Ctx(req, Response(200, "OK", http_headers_new(), ""), http_params_new(), 0, app.user)
+    var ctxPtr = web_null()
+    [unlock-memory-partial]:
+        ctxPtr = @addr(ctx)
+    // Middleware runs before routing for every request.
+    var stopped = 0
+    var hi = 0
+    while hi < len(app.hooks) and stopped == 0:
+        var hk = app.hooks[hi]
+        var rc = web_invoke(hk.handler, ctxPtr, app.user)
+        if rc != 0:
+            stopped = 1
+        hi = hi + 1
+    if stopped != 0:
+        if ctx.handled == 0:
+            web_res_text(ctxPtr, 500, "middleware produced no response")
+    else:
+        var path = http_path(req.target)
+        var idx = web_find_route(app, method, path)
+        if idx >= 0:
+            var r = app.routes[idx]
+            if r.kind == WEB_STATIC:
+                web_serve_static(ctxPtr, r.target, r.pattern, path, req)
+            elif r.kind == WEB_TEXT:
+                web_res_text(ctxPtr, 200, r.target)
+            elif r.kind == WEB_JSON:
+                web_res_json(ctxPtr, 200, r.target)
+            elif r.kind == WEB_REDIRECT:
+                web_res_redirect(ctxPtr, r.target)
+            elif r.kind == WEB_FILE:
+                web_take_response(ctxPtr, http_serve_file(req, r.target))
+            else:
+                web_match_parts(r.pattern, path, ctx.params, true)
+                web_invoke(r.handler, ctxPtr, app.user)
+                if ctx.handled == 0:
+                    web_res_text(ctxPtr, 500, "handler produced no response")
+        else:
+            // Collect methods that match the path to answer 405 with Allow.
+            var allowed = ""
+            var scratch = http_params_new()
+            var i = 0
+            while i < len(app.routes):
+                var rr = app.routes[i]
+                var pathOk = false
+                if rr.kind == WEB_STATIC:
+                    pathOk = web_prefix_ok(rr.pattern, path)
+                else:
+                    pathOk = web_match_parts(rr.pattern, path, scratch, false) >= 0
+                if pathOk and rr.method != "*":
+                    if not web_has_method(allowed, rr.method):
+                        allowed = allowed + " " + rr.method
+                i = i + 1
+            if len(allowed) > 0:
+                http_header_set(ctx.resp.headers, "Allow", http_trim(allowed))
+                web_default_error(ctxPtr, 405, "method not allowed")
+            else:
+                web_default_error(ctxPtr, 404, "not found")
+    var resp = ctx.resp
+    if isHead:
+        http_header_set(resp.headers, "Content-Length", str(len(resp.body)))
+        resp.body = ""
+    return resp
+

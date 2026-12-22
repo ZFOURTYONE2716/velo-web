@@ -1,0 +1,32 @@
+// Velo benchmark server: same routes and responses as bun_server.js and
+// node_server.js.
+//
+//   GET  /             -> text "hello"
+//   GET  /json         -> {"message":"hello","ok":true}
+//   GET  /users/:id    -> {"id":"<id>"}
+//   POST /echo         -> request body echoed as text
+import "pkg:web"
+
+dfn h_index(ctx: Ptr, user: Ptr) -> Unit:
+    web_res_text(ctx, 200, "hello")
+    return
+
+dfn h_user(ctx: Ptr, user: Ptr) -> Unit:
+    var id = web_req_param(ctx, "id")
+    web_res_json(ctx, 200, "{\"id\":" + web_json_str(id) + "}")
+    return
+
+dfn h_echo(ctx: Ptr, user: Ptr) -> Unit:
+    web_res_text(ctx, 200, web_req_body(ctx))
+    return
+
+var app = web_app_new()
+[unlock-memory-partial]:
+    web_get(app, "/", @addr(h_index))
+    web_route_json(app, "GET", "/json", "{\"message\":\"hello\",\"ok\":true}")
+    web_get(app, "/users/:id", @addr(h_user))
+    web_post(app, "/echo", @addr(h_echo))
+app.keepMax = 256
+app.lim.timeoutMs = 0
+println("velo web listening on 18080")
+web_serve(app, 18080)

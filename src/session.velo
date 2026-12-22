@@ -1,0 +1,37 @@
+// Signed-cookie helpers for pkg:web: value + "." + hex(HMAC-SHA256(secret, value)).
+//
+// The signature is 64 lowercase hex characters, so the split point is fixed
+// at len - 65; a tampered value, a wrong secret or a truncated cookie all
+// yield "". The comparison is byte-by-byte without an early exit.
+
+import "pkg:crypto"
+
+// web_ct_eq compares two strings in constant time (length is public).
+dfn web_ct_eq(a: Str, b: Str) -> Bool:
+    if len(a) != len(b):
+        return false
+    var diff = 0
+    var i = 0
+    while i < len(a):
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1
+    return diff == 0
+
+// web_sign returns value + "." + hex(HMAC-SHA256(secret, value)).
+dfn web_sign(secret: Str, value: Str) -> Str:
+    return value + "." + crypto_hex(hmac_sha256(secret, value))
+
+// web_unsign verifies a signed value and returns the original value, or ""
+// when the signature does not match.
+dfn web_unsign(secret: Str, signed: Str) -> Str:
+    var n = len(signed)
+    if n < 66:
+        return ""
+    if signed[n - 65] != 46:
+        return ""
+    var value = slice(signed, 0, n - 65)
+    var sig = slice(signed, n - 64, n)
+    var want = crypto_hex(hmac_sha256(secret, value))
+    if web_ct_eq(sig, want):
+        return value
+    return ""

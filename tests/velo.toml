@@ -1,0 +1,9 @@
+# Test project manifest: the tests consume the package through its public
+# entry (`import "pkg:web"`) exactly as an application does.
+[package]
+name = "web-tests"
+version = "0.1.0"
+entry = "web_test.velo"
+
+[dependencies]
+web = { path = ".." }
