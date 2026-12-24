@@ -1,6 +1,6 @@
 # web
 
-Sites and JSON APIs for Velocode, in pure Velo. `pkg:web` sits on top of
+Sites and JSON APIs for Velocodex, in pure Velo. `pkg:web` sits on top of
 `pkg:http` and adds what a real application needs: route patterns with
 parameters, handler callbacks with a request/response context, middleware
 hooks, HTML templates with escaping, JSON and form helpers, cookies and
@@ -16,7 +16,7 @@ http = "github:ZFOURTYONE2716/velo-http"
 crypto = "github:ZFOURTYONE2716/velo-crypto"
 ```
 
-With the registry alias: `velocode add web` (pulls `http` and `crypto` too).
+With the registry alias: `velocodex add web` (pulls `http` and `crypto` too).
 Import the package unaliased; every public name carries the `web_` prefix
 (`web_get`, `web_req_path`, `web_res_json`, ...):
 
@@ -51,7 +51,7 @@ web_static(app, "/static", "public")
 web_serve(app, 8080)
 ```
 
-Run it with `velocode run app.velo` and open `http://127.0.0.1:8080/`.
+Run it with `velocodex run app.velo` and open `http://127.0.0.1:8080/`.
 
 ## Handlers and the context
 
@@ -303,7 +303,7 @@ Reproduce:
 ```sh
 cd bench
 go build -o loadgen.exe loadgen.go
-../../../selfhost/velocode.exe build velo_server.velo velo_server.exe
+../../../selfhost/velocodex.exe build velo_server.velo velo_server.exe
 ./velo_server.exe &
 # in Git Bash on Windows, stop MSYS from rewriting "/" arguments:
 MSYS_NO_PATHCONV=1 ./loadgen.exe -url http://127.0.0.1:18080 -path / -c 32 -w 1s -d 5s
@@ -314,7 +314,7 @@ node node_server.js &      # port 18083
 ## Testing
 
 ```sh
-velocode run tests/web_test.velo
+velocodex run tests/web_test.velo
 ```
 
 Headless test covering routing/params/precedence, 404/405/HEAD, context
