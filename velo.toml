@@ -10,5 +10,5 @@ entry = "src/web.velo"
 src = "src"
 
 [dependencies]
-http = "github:ZFOURTYONE2716/velo-http"
-crypto = "github:ZFOURTYONE2716/velo-crypto"
+http = "github:velocodex-dev/velo-http"
+crypto = "github:velocodex-dev/velo-crypto"

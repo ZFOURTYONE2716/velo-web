@@ -11,9 +11,9 @@ signed cookies, static files, and a concurrent task-per-connection server.
 ```toml
 # your project's velo.toml
 [dependencies]
-web = "github:ZFOURTYONE2716/velo-web"
-http = "github:ZFOURTYONE2716/velo-http"
-crypto = "github:ZFOURTYONE2716/velo-crypto"
+web = "github:velocodex-dev/velo-web"
+http = "github:velocodex-dev/velo-http"
+crypto = "github:velocodex-dev/velo-crypto"
 ```
 
 With the registry alias: `velocodex add web` (pulls `http` and `crypto` too).
